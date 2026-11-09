@@ -3194,7 +3194,11 @@ class MainWindow(QMainWindow):
         self.current_browser_index = -1
         self.thumbnail_buttons: dict[str, QPushButton] = {}
         self.thumbnail_folder_headers: dict[str, QPushButton] = {}
+        self.thumbnail_folder_paths: dict[str, Path] = {}
         self.collapsed_thumbnail_folders: set[str] = set()
+        self.closed_thumbnail_folders: list[Path] = []
+        self.selected_thumbnail_folders: set[str] = set()
+        self._thumbnail_folder_selection_anchor: Optional[str] = None
         self._thumbnail_folder_anchor_serial = 0
         self.selected_thumbnail_paths: set[str] = set()
         self.addon_actions: dict[str, QAction] = {}
@@ -4627,6 +4631,9 @@ class MainWindow(QMainWindow):
         self.image_path = None
         self.browser_root = None
         self.browser_roots = []
+        self.closed_thumbnail_folders = []
+        self.selected_thumbnail_folders.clear()
+        self._thumbnail_folder_selection_anchor = None
         self.browser_image_paths = [path]
         self.selected_thumbnail_paths.clear()
         self._thumbnail_anchor_path = None
@@ -4705,11 +4712,24 @@ class MainWindow(QMainWindow):
             return self.browser_root
         return None
 
+    def _is_in_closed_thumbnail_folder(self, path: Path | str) -> bool:
+        return any(self._path_is_within(path, folder) for folder in self.closed_thumbnail_folders)
+
+    def _reopen_thumbnail_folder(self, folder: Path | str) -> None:
+        reopened = Path(folder).expanduser().resolve()
+        self.closed_thumbnail_folders = [
+            closed
+            for closed in self.closed_thumbnail_folders
+            if not self._path_is_within(closed, reopened)
+            and not self._path_is_within(reopened, closed)
+        ]
+
     def open_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "폴더 열기", "")
         if not folder:
             return
         root = Path(folder)
+        self._reopen_thumbnail_folder(root)
         image_paths = self._scan_folder_images(root)
         if not image_paths:
             QMessageBox.information(self, "폴더 열기", "폴더 안에서 지원되는 이미지 파일을 찾지 못했습니다.")
@@ -4759,6 +4779,7 @@ class MainWindow(QMainWindow):
             "roots": roots,
             "standalone_files": standalone_files,
             "collapsed_folders": sorted(self.collapsed_thumbnail_folders),
+            "closed_folders": [str(folder) for folder in self.closed_thumbnail_folders],
             "last_image": self.image_path or "",
         }
         target_settings.setValue(BROWSER_SESSION_SETTINGS_KEY, json.dumps(payload, ensure_ascii=False))
@@ -4778,15 +4799,28 @@ class MainWindow(QMainWindow):
 
         self.browser_root = None
         self.browser_roots = []
+        self.closed_thumbnail_folders = [
+            Path(str(item)).expanduser().resolve()
+            for item in payload.get("closed_folders", [])
+            if item
+        ]
         paths: list[str] = []
         for item in payload.get("roots", []):
             root = Path(str(item)).expanduser()
             self._register_browser_root(root)
             if root.is_dir():
-                paths.extend(str(path.resolve()) for path in self._scan_folder_images(root))
+                paths.extend(
+                    str(path.resolve())
+                    for path in self._scan_folder_images(root)
+                    if not self._is_in_closed_thumbnail_folder(path)
+                )
         for item in payload.get("standalone_files", []):
             path = Path(str(item)).expanduser()
-            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            if (
+                path.is_file()
+                and path.suffix.lower() in IMAGE_EXTENSIONS
+                and not self._is_in_closed_thumbnail_folder(path)
+            ):
                 paths.append(str(path.resolve()))
 
         self.browser_image_paths = self._group_browser_paths_by_folder(paths)
@@ -5110,6 +5144,11 @@ class MainWindow(QMainWindow):
             self.thumbnail_layout.setRowStretch(row_index, 0)
         self.thumbnail_buttons.clear()
         self.thumbnail_folder_headers.clear()
+        self.thumbnail_folder_paths.clear()
+        available_folder_keys = self._thumbnail_folder_keys()
+        self.selected_thumbnail_folders.intersection_update(available_folder_keys)
+        if self._thumbnail_folder_selection_anchor not in available_folder_keys:
+            self._thumbnail_folder_selection_anchor = None
         self.selected_thumbnail_paths = {
             path for path in self.selected_thumbnail_paths if path in self.browser_image_paths
         }
@@ -5139,24 +5178,28 @@ class MainWindow(QMainWindow):
                 current_folder_collapsed = folder_key in self.collapsed_thumbnail_folders
                 arrow = "▶" if current_folder_collapsed else "▼"
                 header = QPushButton(f"{arrow}  {header_text}")
-                header.setToolTip(f"{header_text}\n클릭하여 썸네일 접기/펼치기")
+                header.setToolTip(
+                    f"{header_text}\n클릭: 접기/펼치기 · Ctrl/Shift+클릭: 다중 선택 · 우클릭: 폴더 닫기"
+                )
                 header.setCursor(Qt.CursorShape.PointingHandCursor)
                 header.setFlat(True)
                 header.setMinimumWidth(0)
                 header.setAcceptDrops(True)
                 header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                header.setStyleSheet(
-                    "QPushButton { text-align:left; font-weight:700; font-size:13px; padding:8px 8px; "
-                    "margin-top:8px; background:#203040; color:#ffffff; "
-                    "border:0; border-left:4px solid #4cc9f0; border-radius:2px; } "
-                    "QPushButton:hover { background:#2b4256; }"
-                )
+                header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                header.setStyleSheet(self._thumbnail_folder_header_style(folder_key))
                 header.clicked.connect(
                     lambda checked=False, selected_folder=folder: self._toggle_thumbnail_folder(selected_folder)
+                )
+                header.customContextMenuRequested.connect(
+                    lambda pos, selected_folder=folder, selected_header=header: (
+                        self.open_thumbnail_folder_context_menu(selected_folder, selected_header, pos)
+                    )
                 )
                 header.installEventFilter(self)
                 self.thumbnail_layout.addWidget(header, row, 0, 1, self.thumbnail_columns)
                 self.thumbnail_folder_headers[folder_key] = header
+                self.thumbnail_folder_paths[folder_key] = folder
                 row += 1
                 current_folder = folder
                 col = 0
@@ -5191,6 +5234,7 @@ class MainWindow(QMainWindow):
                 row += 1
                 col = 0
         self.thumbnail_layout.setRowStretch(row + 1, 1)
+        self._refresh_thumbnail_folder_selection_styles()
         self._update_thumbnail_folders_toggle_button()
         self._select_thumbnail(self.image_path)
         self.thumbnail_load_timer.start()
@@ -5789,6 +5833,154 @@ class MainWindow(QMainWindow):
             return matching_root.name
         return f"{matching_root.name} / {relative}"
 
+    def _thumbnail_folder_header_style(self, folder_key: str) -> str:
+        selected = folder_key in self.selected_thumbnail_folders
+        background = "#5b3b12" if selected else "#203040"
+        hover = "#704b18" if selected else "#2b4256"
+        accent = "#f59e0b" if selected else "#4cc9f0"
+        return (
+            "QPushButton { text-align:left; font-weight:700; font-size:13px; padding:8px 8px; "
+            f"margin-top:8px; background:{background}; color:#ffffff; "
+            f"border:0; border-left:4px solid {accent}; border-radius:2px; }} "
+            f"QPushButton:hover {{ background:{hover}; }}"
+        )
+
+    def _refresh_thumbnail_folder_selection_styles(self) -> None:
+        for folder_key, header in self.thumbnail_folder_headers.items():
+            header.setStyleSheet(self._thumbnail_folder_header_style(folder_key))
+
+    def _select_thumbnail_folder(self, folder_key: str, modifiers: Qt.KeyboardModifier) -> None:
+        folder_keys = list(self.thumbnail_folder_headers)
+        if folder_key not in folder_keys:
+            return
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            anchor = self._thumbnail_folder_selection_anchor
+            if anchor not in folder_keys:
+                anchor = folder_key
+            start = folder_keys.index(anchor)
+            end = folder_keys.index(folder_key)
+            if start > end:
+                start, end = end, start
+            self.selected_thumbnail_folders = set(folder_keys[start:end + 1])
+            self._thumbnail_folder_selection_anchor = folder_key
+        elif modifiers & Qt.KeyboardModifier.ControlModifier:
+            if folder_key in self.selected_thumbnail_folders:
+                self.selected_thumbnail_folders.remove(folder_key)
+            else:
+                self.selected_thumbnail_folders.add(folder_key)
+            self._thumbnail_folder_selection_anchor = folder_key
+        else:
+            self.selected_thumbnail_folders = {folder_key}
+            self._thumbnail_folder_selection_anchor = folder_key
+        self._refresh_thumbnail_folder_selection_styles()
+        self._set_status(f"썸네일 폴더 {len(self.selected_thumbnail_folders)}개 선택")
+
+    def thumbnail_folder_context_menu(self, folder: Path) -> QMenu:
+        folder_key = self._resolved_path_key(folder)
+        if folder_key not in self.selected_thumbnail_folders:
+            self._select_thumbnail_folder(folder_key, Qt.KeyboardModifier.NoModifier)
+        selected_folders = [
+            self.thumbnail_folder_paths[key]
+            for key in self.thumbnail_folder_headers
+            if key in self.selected_thumbnail_folders and key in self.thumbnail_folder_paths
+        ]
+        menu = QMenu(self)
+        label = "폴더 닫기" if len(selected_folders) == 1 else f"선택한 폴더 {len(selected_folders)}개 닫기"
+        close_action = menu.addAction(label)
+        close_action.triggered.connect(
+            lambda checked=False, targets=selected_folders: self.close_thumbnail_folders(targets)
+        )
+        return menu
+
+    def open_thumbnail_folder_context_menu(
+        self,
+        folder: Path,
+        header: QPushButton,
+        pos: QPoint,
+    ) -> None:
+        menu = self.thumbnail_folder_context_menu(folder)
+        menu.exec(header.mapToGlobal(pos))
+
+    def close_thumbnail_folders(self, folders: list[Path]) -> None:
+        resolved: list[Path] = []
+        for folder in folders:
+            candidate = Path(folder).expanduser().resolve()
+            if any(self._resolved_path_key(candidate) == self._resolved_path_key(item) for item in resolved):
+                continue
+            resolved.append(candidate)
+        top_level_folders = [
+            folder
+            for folder in resolved
+            if not any(
+                folder != other and self._path_is_within(folder, other)
+                for other in resolved
+            )
+        ]
+        if not top_level_folders:
+            return
+
+        previous_paths = list(self.browser_image_paths)
+        removed_paths = [
+            path
+            for path in previous_paths
+            if any(self._path_is_within(path, folder) for folder in top_level_folders)
+        ]
+        if not removed_paths:
+            return
+        removed_set = set(removed_paths)
+        previous_index = self.current_browser_index
+        self.browser_image_paths = [path for path in previous_paths if path not in removed_set]
+
+        self.browser_roots = [
+            root
+            for root in self.browser_roots
+            if not any(self._path_is_within(root, folder) for folder in top_level_folders)
+        ]
+        self.closed_thumbnail_folders = [
+            closed
+            for closed in self.closed_thumbnail_folders
+            if not any(self._path_is_within(closed, folder) for folder in top_level_folders)
+        ]
+        for folder in top_level_folders:
+            if any(self._path_is_within(folder, root) for root in self.browser_roots):
+                self.closed_thumbnail_folders.append(folder)
+        self.browser_root = self.browser_roots[0] if self.browser_roots else None
+
+        self.collapsed_thumbnail_folders = {
+            key
+            for key in self.collapsed_thumbnail_folders
+            if not any(
+                self._path_is_within(path, folder)
+                for folder in top_level_folders
+                for path in [self.thumbnail_folder_paths.get(key)]
+                if path is not None
+            )
+        }
+        self.selected_thumbnail_folders.clear()
+        self._thumbnail_folder_selection_anchor = None
+        self.selected_thumbnail_paths.difference_update(removed_set)
+        if self._thumbnail_anchor_path in removed_set:
+            self._thumbnail_anchor_path = None
+
+        target: Optional[str] = None
+        if self.image_path in removed_set and self.browser_image_paths:
+            target_index = max(0, min(previous_index, len(self.browser_image_paths) - 1))
+            target = self.browser_image_paths[target_index]
+        self.current_browser_index = (
+            self.browser_image_paths.index(self.image_path)
+            if self.image_path in self.browser_image_paths
+            else -1
+        )
+        self._hide_thumbnail_hover_preview()
+        self._populate_thumbnails()
+        if target is not None:
+            self._load_image_path(target, preserve_calibration=True)
+        if self._browser_session_auto_enabled():
+            self._save_browser_session()
+        self._set_status(
+            f"썸네일 폴더 {len(top_level_folders)}개 닫기 · 이미지 {len(removed_paths)}개 제거"
+        )
+
     def _toggle_thumbnail_folder(self, folder: Path) -> None:
         key = self._resolved_path_key(folder)
         header = self.thumbnail_folder_headers.get(key)
@@ -5944,6 +6136,23 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event) -> bool:
         if (
+            watched in self.thumbnail_folder_headers.values()
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            folder_key = next(
+                (key for key, header in self.thumbnail_folder_headers.items() if header is watched),
+                None,
+            )
+            if folder_key is not None:
+                modifiers = event.modifiers()
+                self._select_thumbnail_folder(folder_key, modifiers)
+                if modifiers & (
+                    Qt.KeyboardModifier.ShiftModifier
+                    | Qt.KeyboardModifier.ControlModifier
+                ):
+                    return True
+        if (
             watched is self.favorite_tab_bar
             and event.type() == QEvent.Type.MouseButtonPress
             and event.button() == Qt.MouseButton.LeftButton
@@ -6071,7 +6280,10 @@ class MainWindow(QMainWindow):
         had_loaded_image = self.image_path is not None
         for root in roots or []:
             if root.is_dir():
+                self._reopen_thumbnail_folder(root)
                 self._register_browser_root(root)
+        for path in normalized:
+            self._reopen_thumbnail_folder(Path(path).parent)
         existing_by_key = {
             self._resolved_path_key(path): path for path in self.browser_image_paths
         }
@@ -6276,6 +6488,9 @@ class MainWindow(QMainWindow):
         self.records.clear()
         self.image_states = self._project_image_states_from_payload(payload, image_path)
         self.browser_image_paths = browser_paths or [image_path]
+        self.closed_thumbnail_folders = []
+        self.selected_thumbnail_folders.clear()
+        self._thumbnail_folder_selection_anchor = None
         self.selected_thumbnail_paths.clear()
         self._thumbnail_anchor_path = None
         self.selected_favorite_paths.clear()

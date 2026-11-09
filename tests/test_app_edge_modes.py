@@ -372,6 +372,75 @@ def test_thumbnail_folder_button_collapses_and_expands_all_folders(tmp_path):
         window.close()
 
 
+def test_thumbnail_folders_support_modifier_selection_batch_close_and_session_restore(tmp_path):
+    from PySide6.QtTest import QTest
+
+    app = _app()
+    root = tmp_path / "root"
+    root.mkdir()
+    folders = [root / f"folder-{index}" for index in range(3)]
+    paths = []
+    for index, folder in enumerate(folders):
+        folder.mkdir()
+        path = folder / "image.png"
+        cv2.imwrite(str(path), np.full((30, 40, 3), 50 + index * 80, dtype=np.uint8))
+        paths.append(str(path.resolve()))
+    settings = QSettings(str(tmp_path / "folder-close.ini"), QSettings.Format.IniFormat)
+    settings.clear()
+
+    window = MainWindow()
+    restored = MainWindow()
+    try:
+        window.browser_root = root.resolve()
+        window.browser_roots = [root.resolve()]
+        window.browser_image_paths = paths
+        window.show()
+        window._populate_thumbnails()
+        app.processEvents()
+
+        folder_keys = [window._resolved_path_key(folder) for folder in folders]
+        QTest.mouseClick(
+            window.thumbnail_folder_headers[folder_keys[0]],
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.ControlModifier,
+        )
+        QTest.mouseClick(
+            window.thumbnail_folder_headers[folder_keys[2]],
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.ShiftModifier,
+        )
+        assert window.selected_thumbnail_folders == set(folder_keys)
+
+        QTest.mouseClick(
+            window.thumbnail_folder_headers[folder_keys[1]],
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.ControlModifier,
+        )
+        assert window.selected_thumbnail_folders == {folder_keys[0], folder_keys[2]}
+        assert "#f59e0b" in window.thumbnail_folder_headers[folder_keys[0]].styleSheet()
+        assert "#4cc9f0" in window.thumbnail_folder_headers[folder_keys[1]].styleSheet()
+
+        menu = window.thumbnail_folder_context_menu(folders[0])
+        assert menu.actions()[0].text() == "선택한 폴더 2개 닫기"
+        menu.actions()[0].trigger()
+
+        assert window.browser_image_paths == [paths[1]]
+        assert set(window.thumbnail_folder_headers) == {folder_keys[1]}
+        assert {window._resolved_path_key(folder) for folder in window.closed_thumbnail_folders} == {
+            folder_keys[0],
+            folder_keys[2],
+        }
+
+        window._save_browser_session(settings)
+        assert restored._restore_browser_session(settings) is True
+        assert restored.browser_image_paths == [paths[1]]
+        assert set(restored.thumbnail_folder_headers) == {folder_keys[1]}
+    finally:
+        window.close()
+        restored.close()
+        settings.clear()
+
+
 def test_recognize_segments_line_mode_by_segment_size():
     window = _window_with_edge_image()
     try:
