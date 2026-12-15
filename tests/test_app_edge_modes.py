@@ -998,6 +998,9 @@ def test_segmented_edge_shows_only_guide_intersection_angles():
         assert not [row for row in window.last_measurements if row["kind"] == "edge_segment_to_reference"]
         guide_rows = [row for row in window.last_measurements if row["kind"] == "edge_guide_intersection"]
         assert len(guide_rows) == 1
+        assert window.summary_labels["선 각도"].isHidden()
+        assert "교점 각도 1개" in window.summary_labels["교점 각도"].text()
+        assert "경계 길이 1개" in window.summary_labels["경계 길이"].text()
         assert len(window.canvas.angle_items) >= 2
     finally:
         window.close()
@@ -1087,6 +1090,99 @@ def test_measurements_dock_is_hidden_by_default():
     window = _window_with_edge_image()
     try:
         assert window.measurements_dock.isHidden()
+    finally:
+        window.close()
+
+
+def test_measurement_summary_separates_units_excludes_setup_and_follows_edits():
+    window = _window_with_edge_image()
+    try:
+        window.records = {
+            "S1": LineRecord("S1", "scale", (0, 0), (90, 0)),
+            "R1": LineRecord("R1", "reference", (0, 0), (0, 100)),
+            "G1": LineRecord("G1", "guide", (0, 40), (159, 40)),
+        }
+        window._refresh_table()
+        assert not window.summary_empty.isHidden()
+        assert all(label.isHidden() for label in window.summary_labels.values())
+
+        window.records.update({
+            "E1": LineRecord("E1", "edge", (20, 10), (20, 30)),
+            "E2": LineRecord("E2", "edge", (50, 10), (90, 10)),
+            "C1": LineRecord("C1", "curvature", (0, 0), (80, 80), curvature_radius_px=8.0, curvature_quality=.5),
+            "C2": LineRecord("C2", "curvature", (0, 0), (90, 90), curvature_radius_px=12.0, curvature_quality=.9),
+        })
+        window.canvas.redraw_lines(list(window.records.values()))
+        window._refresh_table()
+        labels = window.summary_labels
+        assert window.measurement_table.rowCount() == 6
+        assert window.summary_empty.isHidden()
+        assert "2개 · 평균 45.00°" in labels["선 각도"].toolTip()
+        assert "2개 · 평균 30 px" in labels["경계 길이"].toolTip()
+        assert "최소 20 px · 최대 40 px" in labels["경계 길이"].toolTip()
+        assert "2개 · 평균 10 px" in labels["곡률 반경"].toolTip()
+        assert labels["CD 길이"].isHidden()
+        window.nm_per_px = 0.25
+        window._refresh_table()
+        assert "7.5 nm" in labels["경계 길이"].text()
+        assert "2.5 nm (10 px)" in labels["곡률 반경"].toolTip()
+        window.canvas.line_items["E2"].setSelected(True)
+        window.delete_selected()
+        assert "1개 · 평균 5 nm" in labels["경계 길이"].toolTip()
+        assert "1개 · 평균 0.00°" in labels["선 각도"].toolTip()
+        window.undo()
+        assert "2개 · 평균 7.5 nm" in labels["경계 길이"].toolTip()
+    finally:
+        window.close()
+
+
+def test_measurement_summary_follows_cd_measurement_mode_and_image_change(tmp_path):
+    from PySide6.QtTest import QTest
+
+    window = _window_with_edge_image()
+    try:
+        for x in (20, 60, 120):
+            window._create_edge_line((x, 5), (x, 110))
+        window.records["G1"] = LineRecord("G1", "guide", (0, 50), (159, 50))
+        window.canvas.redraw_lines(list(window.records.values()))
+        window.ribbon_tabs.setCurrentIndex(2)
+        window.show()
+        buttons = {b.text(): b for b in window.ribbon_tabs.currentWidget().findChildren(QPushButton)}
+        QTest.mouseClick(buttons["CD 측정"], Qt.MouseButton.LeftButton)
+        _app().processEvents()
+        labels = window.summary_labels
+        assert window.measurement_summary.isVisible()
+        assert window.measurement_summary.geometry().bottom() < window.measurement_table.y()
+        assert window.measurement_table.rowCount() == 3
+        assert "3개 · 평균 90.00°" in labels["교점 각도"].toolTip()
+        assert "2개 · 평균 50 px" in labels["CD 길이"].toolTip()
+        window.cd_segment_combo.setCurrentIndex(window.cd_segment_combo.findData("even"))
+        window.calculate_cd_lengths()
+        assert "1개 · 평균 60 px" in labels["CD 길이"].toolTip()
+        window.canvas.line_items["E3"].setSelected(True)
+        window.canvas.line_items["E3"].moveBy(5, 0)
+        window._handle_scene_changed()
+        assert "1개 · 평균 65 px" in labels["CD 길이"].toolTip()
+        window._handle_line_created("guide", (0, 80), (159, 80), None)
+        assert "2개 · 평균 65 px" in labels["CD 길이"].toolTip()
+        assert "6개 · 평균 90.00°" in labels["교점 각도"].toolTip()
+        window._show_segment_profile_mode()
+        assert window.measurement_summary.isHidden()
+        QTest.mouseClick(buttons["각도 계산"], Qt.MouseButton.LeftButton)
+        assert window.measurement_summary.isVisible()
+        assert labels["CD 길이"].isHidden()
+        assert labels["교점 각도"].isVisible()
+        window.clear_guides()
+        assert labels["교점 각도"].isHidden()
+        window.records["G2"] = LineRecord("G2", "guide", (0, 50), (159, 50))
+        window.calculate_cd_lengths()
+        assert not labels["CD 길이"].isHidden()
+        path = tmp_path / "empty.png"
+        cv2.imwrite(str(path), np.zeros((100, 160, 3), dtype=np.uint8))
+        window._load_image_path(str(path))
+        assert window.summary_empty.isVisible()
+        assert all(label.isHidden() for label in labels.values())
+        assert window.measurement_table.rowCount() == 0
     finally:
         window.close()
 

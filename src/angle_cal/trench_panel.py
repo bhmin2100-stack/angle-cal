@@ -750,7 +750,17 @@ class TrenchPanel(QWidget):
         self.profile_copy_shortcut.activated.connect(self._copy_profile_rows)
         self.local_table=self._table(['측벽','시작 깊이','Nega 끝','국부 Bow','현 대비','역경사°'])
         self.tables.addTab(self.profile_page,'Gapseam 좌표 (Å)')
-        self.tables.addTab(self.cd_table,'깊이별 CD');lower.addWidget(self.tables)
+        self.cd_page = QWidget()
+        cd_layout = QVBoxLayout(self.cd_page)
+        cd_layout.setContentsMargins(4, 4, 4, 4)
+        self.cd_summary = QLabel("CD 측정값 없음")
+        self.cd_summary.setWordWrap(True)
+        self.cd_summary.setStyleSheet(
+            "background: #eef5fc; color: #233e57; border: 1px solid #c8dbee; border-radius: 4px; padding: 4px 8px;"
+        )
+        cd_layout.addWidget(self.cd_summary)
+        cd_layout.addWidget(self.cd_table, 1)
+        self.tables.addTab(self.cd_page,'깊이별 CD');lower.addWidget(self.tables)
         self.cd_table.cellClicked.connect(self._cd_selected);self.graph.depth_selected.connect(self.select_depth)
         left.setSizes([560,230]);lower.setSizes([320,500])
         sidebar=QWidget()
@@ -1090,6 +1100,7 @@ class TrenchPanel(QWidget):
         self.graph.selected_y = None
         self.graph.update()
         self.cd_table.setRowCount(0)
+        self.cd_summary.setText("CD 측정값 없음")
         self.profile_table.setRowCount(0)
         self.profile_status.setText('분석 후 Gapseam용 X·Y 좌표가 표시됩니다.')
         self.local_table.setRowCount(0)
@@ -1357,6 +1368,14 @@ class TrenchPanel(QWidget):
         self.summary_label.setMinimumHeight(max(self.summary_label.heightForWidth(max(200,self.summary_label.width())),
                                                self.summary_label.fontMetrics().lineSpacing()*(len(lines)+1)))
         self.controls_layout.activate()
+        # Summarize the sampled rows, not the full-resolution wall traces.
+        widths = (r.sample_right - r.sample_left) * factor
+        widths = widths[np.isfinite(widths)]
+        self.cd_summary.setText(
+            f"CD {len(widths)}개 · 평균 <b>{format_number(np.mean(widths), 6)} {unit}</b>"
+            f" · 최소 {format_number(np.min(widths), 6)} {unit} · 최대 {format_number(np.max(widths), 6)} {unit}"
+            if len(widths) else "CD 측정값 없음"
+        )
         self.cd_table.setHorizontalHeaderLabels([f"깊이 ({unit})", f"CD ({unit})", "왼쪽 X (px)", "오른쪽 X (px)"])
         self.cd_table.setRowCount(len(r.sample_y))
         for row, (y, l, right) in enumerate(zip(r.sample_y, r.sample_left, r.sample_right)):

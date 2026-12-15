@@ -3874,8 +3874,10 @@ class MainWindow(QMainWindow):
         self.cd_segment_combo.addItem("CD 짝수번째", "even")
         angle_button = QPushButton("각도 계산")
         angle_button.clicked.connect(lambda: self.calculate_angles(reset_hidden=True))
+        angle_button.clicked.connect(self._open_measurements_table)
         cd_button = QPushButton("CD 측정")
         cd_button.clicked.connect(self.calculate_cd_lengths)
+        cd_button.clicked.connect(self._open_measurements_table)
         self.curvature_tool_checkbox = QCheckBox("곡률 측정")
         self.curvature_tool_checkbox.toggled.connect(self.toggle_curvature_tool)
         measurement_group.addWidget(self.cd_segment_combo)
@@ -4349,9 +4351,34 @@ class MainWindow(QMainWindow):
         dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         container = QWidget()
         layout = QVBoxLayout(container)
-        self.calibration_label = QLabel("Calibration: -")
+        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setSpacing(4)
+        self.measurement_summary = QFrame()
+        self.measurement_summary.setObjectName("measurementSummary")
+        self.measurement_summary.setStyleSheet(
+            "QFrame#measurementSummary { background: #eef5fc; border: 1px solid #c8dbee; border-radius: 4px; }"
+            "QFrame#measurementSummary QLabel { color: #233e57; }"
+        )
+        self.summary_grid = QGridLayout(self.measurement_summary)
+        self.summary_grid.setContentsMargins(8, 4, 8, 5)
+        self.summary_grid.setHorizontalSpacing(10)
+        self.summary_grid.setVerticalSpacing(2)
+        self.summary_grid.setColumnStretch(0, 1)
+        self.summary_grid.setColumnStretch(1, 1)
+        self.summary_grid.addWidget(QLabel("<b>측정 요약</b>"), 0, 0)
+        self.calibration_label = QLabel("스케일 미보정")
+        self.calibration_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.summary_grid.addWidget(self.calibration_label, 0, 1)
+        self.summary_empty = QLabel("측정값 없음")
+        self.summary_grid.addWidget(self.summary_empty, 1, 0, 1, 2)
+        self.summary_labels: dict[str, QLabel] = {}
+        for name in ("선 각도", "교점 각도", "경계 길이", "CD 길이", "곡률 반경"):
+            label = QLabel(self.measurement_summary)
+            label.hide()
+            self.summary_labels[name] = label
         self.detection_preview_label = QLabel("경계인식 범위: -")
         self.detection_preview_label.setWordWrap(True)
+        self.detection_preview_label.hide()
         self.detection_preview_label.setStyleSheet(
             "QLabel {"
             "background: rgba(0, 170, 90, 35);"
@@ -4377,10 +4404,10 @@ class MainWindow(QMainWindow):
             "}"
         )
         self.segment_profile_label.hide()
-        layout.addWidget(self.calibration_label)
         layout.addWidget(self.detection_preview_label)
         layout.addWidget(self.segment_profile_label)
-        layout.addWidget(self.measurement_table)
+        layout.addWidget(self.measurement_summary)
+        layout.addWidget(self.measurement_table, 1)
 
         controls = QHBoxLayout()
         delete_button = QPushButton("선택 삭제")
@@ -4397,14 +4424,19 @@ class MainWindow(QMainWindow):
 
     def _show_measurements_mode(self) -> None:
         self.measurements_dock.setWindowTitle("측정값")
-        self.calibration_label.show()
-        self.detection_preview_label.show()
+        self.measurement_summary.show()
         self.segment_profile_label.hide()
         self.measurement_table.show()
 
+    def _open_measurements_table(self) -> None:
+        if self.image_bgr is not None:
+            self._show_measurements_mode()
+            self.measurements_dock.show()
+            self.measurements_dock.raise_()
+
     def _show_segment_profile_mode(self) -> None:
         self.measurements_dock.setWindowTitle("세그먼트 밝기")
-        self.calibration_label.hide()
+        self.measurement_summary.hide()
         self.detection_preview_label.hide()
         self.measurement_table.hide()
         self.segment_profile_label.show()
@@ -7135,7 +7167,10 @@ class MainWindow(QMainWindow):
             self._create_guide_line(start, end)
         self.canvas.redraw_lines(list(self.records.values()))
         self._refresh_curvature_overlay()
-        self._refresh_table()
+        if tool in {"edge", "guide", "reference"} and self.last_measurements:
+            self._refresh_guide_measurements()
+        else:
+            self._refresh_table()
         self._update_search_range_overlay()
         self._apply_visibility()
         if tool == "reference":
@@ -8021,12 +8056,13 @@ class MainWindow(QMainWindow):
         if not edges:
             self.canvas.clear_angle_items()
             self.canvas.clear_cd_items()
+            self.last_measurements.clear()
+            self._refresh_table()
             return
-        self.calculate_angles(reset_hidden=False, update_status=False)
-        if guides and had_cd_measurements and self.visibility.get("cd", True):
-            self.calculate_cd_lengths(silent=True, update_angles=False, update_status=False)
-        elif not guides or not had_cd_measurements or not self.visibility.get("cd", True):
-            self.canvas.clear_cd_items()
+        if len(edges) >= 2 and guides and had_cd_measurements and self.visibility.get("cd", True):
+            self.calculate_cd_lengths(silent=True, update_status=False)
+        else:
+            self.calculate_angles(reset_hidden=False, update_status=False)
 
     def clear_guides(self, redraw: bool = True) -> None:
         if redraw:
@@ -8035,6 +8071,7 @@ class MainWindow(QMainWindow):
             del self.records[record_id]
         self.canvas.clear_angle_items()
         self.canvas.clear_cd_items()
+        self.last_measurements = [row for row in self.last_measurements if row["kind"] == "edge_to_reference"]
         if redraw:
             self.canvas.redraw_lines(list(self.records.values()))
             self._refresh_table()
@@ -8050,13 +8087,16 @@ class MainWindow(QMainWindow):
         guides = [record for record in self.records.values() if record.kind == "guide"]
         if len(edges) < 2 or not guides:
             self.canvas.clear_cd_items()
+            self.last_measurements = [row for row in self.last_measurements if row["kind"] != "cd_length"]
+            self._refresh_table()
             if not silent:
                 QMessageBox.information(self, "CD 길이", "CD 길이를 재려면 경계선 2개 이상과 가이드선이 필요합니다.")
             return
         if update_angles:
-            self.calculate_angles(reset_hidden=False, update_status=False)
+            self.calculate_angles(reset_hidden=False, update_status=False, refresh_table=False)
         else:
             self.canvas.clear_cd_items()
+            self.last_measurements = [row for row in self.last_measurements if row["kind"] != "cd_length"]
         self._sync_records_from_canvas()
         edges = [record for record in self.records.values() if record.kind == "edge"]
         guides = [record for record in self.records.values() if record.kind == "guide"]
@@ -8120,6 +8160,7 @@ class MainWindow(QMainWindow):
                     }
                 )
                 created += 1
+        self._refresh_table()
         self._apply_visibility()
         if update_status:
             self._set_status(f"CD 길이 {created}개를 표시했습니다.")
@@ -8425,6 +8466,7 @@ class MainWindow(QMainWindow):
         reset_hidden: bool = True,
         visible_measurement_ids: Optional[set[str]] = None,
         update_status: bool = True,
+        refresh_table: bool = True,
     ) -> None:
         if self.image_bgr is None:
             return
@@ -8543,7 +8585,8 @@ class MainWindow(QMainWindow):
                             "nm_per_px": self.nm_per_px if self.nm_per_px else "",
                         }
                     )
-        self._refresh_table()
+        if refresh_table:
+            self._refresh_table()
         self._apply_visibility()
         if update_status:
             self._set_status(f"각도 {len(self.last_measurements)}개를 계산했습니다. 숫자 라벨은 선택해서 옮길 수 있습니다.")
@@ -8987,6 +9030,7 @@ class MainWindow(QMainWindow):
     def _show_image(self, keep_view: bool = False) -> None:
         if self.image_bgr is None:
             return
+        self.last_measurements.clear()
         view_state = self._canvas_view_state() if keep_view else None
         self.canvas.set_image(self._pixmap_from_bgr(self._adjusted_image_bgr()))
         self._restore_canvas_view_state(view_state)
@@ -9097,6 +9141,7 @@ class MainWindow(QMainWindow):
         self.records[record.id] = record
         self._refresh_curvature_overlay()
         self._refresh_table()
+        self._open_measurements_table()
         if radius_nm is not None:
             result_text = f"{record.id}: R {format_number(radius_nm, 4)} nm ({result.radius_px:.2f} px), 품질 {result.quality:.2f}"
         else:
@@ -9140,10 +9185,11 @@ class MainWindow(QMainWindow):
         self._set_status(f"선택 개체 {len(selected_ids)}개의 선 양식을 바꿨습니다.")
 
     def _axis_changed(self) -> None:
-        if self.current_tool != "reference":
-            return
         reference = self._reference_record()
         if reference is None:
+            self._refresh_table()
+            return
+        if self.current_tool != "reference":
             return
         reference.axis = self.axis_combo.currentData()
         reference.label = self._reference_label(reference.axis)
@@ -9195,7 +9241,12 @@ class MainWindow(QMainWindow):
             item.setScale(max(0.05, item.scale() * factor))
             item.setSelected(True)
 
-        self._refresh_table()
+        if self.last_measurements and any(
+            self.records[rid].kind in {"edge", "guide"} for rid in selected_ids if rid in self.records
+        ):
+            self._refresh_guide_measurements()
+        else:
+            self._refresh_table()
         self._update_search_range_overlay()
         self._apply_visibility()
 
@@ -9587,6 +9638,7 @@ class MainWindow(QMainWindow):
     def _show_detection_preview(self) -> None:
         self.canvas.clear_detection_preview()
         self._show_measurements_mode()
+        self.detection_preview_label.show()
         segment_size_px = self.curve_sensitivity_spin.value()
         self.detection_preview_label.setText(
             f"경계인식 범위: {self._search_range_label()}\n"
@@ -9602,9 +9654,9 @@ class MainWindow(QMainWindow):
         self.canvas.clear_detection_preview()
         if hasattr(self, "detection_preview_label"):
             self.detection_preview_label.setText("경계인식 범위: -")
+            self.detection_preview_label.hide()
 
     def _handle_scene_changed(self) -> None:
-        self._refresh_table()
         moved_measurement_parent = any(
             record_id in self.records and self.records[record_id].kind in {"edge", "guide"}
             for record_id in self.canvas.selected_line_ids()
@@ -9615,6 +9667,8 @@ class MainWindow(QMainWindow):
         if moved_measurement_parent:
             self._refresh_guide_measurements()
             self._update_edge_length_overlay(sync=False)
+        else:
+            self._refresh_table()
         self._update_search_range_overlay()
         self.canvas.update_group_boxes(list(self.records.values()))
         self._update_object_visibility_controls()
@@ -9685,6 +9739,7 @@ class MainWindow(QMainWindow):
     def _refresh_table(self) -> None:
         self._sync_records_from_canvas()
         self._refresh_curvature_values()
+        samples = {name: [] for name in self.summary_labels}
         rows = [record for record in self.records.values() if record.kind != "guide"]
         self.measurement_table.setRowCount(len(rows))
         for row_idx, record in enumerate(rows):
@@ -9693,6 +9748,8 @@ class MainWindow(QMainWindow):
                 length_nm = record.value_nm
                 angle_text = f"q {float(record.curvature_quality or 0.0):.2f}"
                 kind_text = "곡률 반경"
+                if record.curvature_radius_px is not None:
+                    samples["곡률 반경"].append(length_px)
             else:
                 length_px = record_length(record)
                 length_nm = length_px * self.nm_per_px if self.nm_per_px else None
@@ -9710,6 +9767,9 @@ class MainWindow(QMainWindow):
                         0.0 if self.axis_combo.currentData() == "horizontal" else 90.0,
                     )
                 angle_text = f"{angle:.2f}°"
+                samples["경계 길이"].append(length_px)
+                if not has_segmented_edge_angle(record):
+                    samples["선 각도"].append(angle)
             elif record.kind == "reference":
                 angle_text = f"{line_angle_degrees(record.start, record.end):.2f}°"
             elif record.kind != "curvature":
@@ -9724,9 +9784,43 @@ class MainWindow(QMainWindow):
             for col_idx, value in enumerate(values):
                 self.measurement_table.setItem(row_idx, col_idx, QTableWidgetItem(value))
         self.measurement_table.resizeColumnsToContents()
+        # Guide crossings and CD intervals are results, not extra boundary rows.
+        for result in self.last_measurements:
+            if result["kind"] == "edge_guide_intersection":
+                samples["교점 각도"].append(float(result["angle_deg"]))
+            elif result["kind"] == "cd_length":
+                samples["CD 길이"].append(float(result["cd_length_px"]))
+        self._update_measurement_summary(samples)
+
+    def _update_measurement_summary(self, samples: dict[str, list[float]]) -> None:
         self.calibration_label.setText(
-            f"Calibration: {format_number(self.nm_per_px, 6)} nm/px" if self.nm_per_px else "Calibration: -"
+            f"스케일 {format_number(self.nm_per_px, 6)} nm/px" if self.nm_per_px else "스케일 미보정"
         )
+        count = 0
+        for name, label in self.summary_labels.items():
+            values = [v for v in samples[name] if math.isfinite(v)]
+            if not values:
+                label.hide()
+                continue
+            mean = math.fsum(values) / len(values)
+            is_angle = name in ("선 각도", "교점 각도")
+
+            def display(value: float) -> str:
+                if is_angle:
+                    return f"{value:.2f}°"
+                if self.nm_per_px:
+                    return f"{format_number(value * self.nm_per_px, 6)} nm"
+                return f"{format_number(value, 6)} px"
+
+            label.setText(f"{name} {len(values)}개 · 평균 <b>{display(mean)}</b>")
+            detail = f"{name} {len(values)}개 · 평균 {display(mean)}"
+            if not is_angle and self.nm_per_px:
+                detail += f" ({format_number(mean, 6)} px)"
+            label.setToolTip(f"{detail}\n최소 {display(min(values))} · 최대 {display(max(values))}")
+            self.summary_grid.addWidget(label, 1 + count // 2, count % 2)
+            label.show()
+            count += 1
+        self.summary_empty.setVisible(count == 0)
 
     def _next_id(self, prefix: str) -> str:
         value = f"{prefix}{self._counter}"

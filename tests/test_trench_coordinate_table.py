@@ -25,7 +25,9 @@ def test_default_lower_table_matches_gapseam_coordinates_and_actual_keyboard_cop
         table=p.profile_table
         assert p.tables.currentWidget() is p.profile_page
         assert not p.tables.tabBar().isHidden()
-        assert p.tables.widget(1) is p.cd_table
+        assert p.tables.widget(1) is p.cd_page
+        assert p.cd_page.isAncestorOf(p.cd_summary) and p.cd_page.isAncestorOf(p.cd_table)
+        assert not p.cd_summary.isVisible()
         assert [table.horizontalHeaderItem(i).text() for i in (0,1)]==['X (Å)','Y (Å)']
         assert table.rowCount()==len(expected) and table.columnCount()==2
         assert [[float(table.item(row,col).text()) for col in (0,1)] for row in range(table.rowCount())]==expected

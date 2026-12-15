@@ -10,6 +10,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from angle_cal.app import MainWindow
+from angle_cal.number_format import format_number
 from angle_cal.trench_analysis import TrenchOptions, analyze_trench, export_trench_csv, find_local_bowing
 from angle_cal.trench_panel import TrenchPanel
 
@@ -180,6 +181,12 @@ def test_workspace_real_mouse_roi_worker_navigation_and_exports(qt_app, tmp_path
     QTest.mouseClick(panel.analyze_button, Qt.MouseButton.LeftButton)
     finish_analysis(panel, qt_app)
     assert panel.cd_table.rowCount() >= 9
+    panel.tables.setCurrentWidget(panel.cd_page)
+    qt_app.processEvents()
+    assert panel.cd_summary.isVisible() and panel.cd_summary.geometry().bottom() < panel.cd_table.y()
+    widths = panel.result.sample_right - panel.result.sample_left
+    assert f"CD {len(widths)}개 · 평균 <b>{format_number(widths.mean(), 6)} px</b>" in panel.cd_summary.text()
+    assert f"최소 {format_number(widths.min(), 6)} px · 최대 {format_number(widths.max(), 6)} px" in panel.cd_summary.text()
     assert panel.local_table.rowCount() >= 2
     panel._local_selected(0, 0)
     assert panel.selected_band.rect().height() > 0
@@ -194,6 +201,7 @@ def test_workspace_real_mouse_roi_worker_navigation_and_exports(qt_app, tmp_path
     assert data["nm_per_px"] == .5
     panel.threshold_spin.setValue(100)
     assert panel.result is None and not panel.export_button.isEnabled()
+    assert panel.cd_summary.text() == "CD 측정값 없음"
     panel.close()
 
 
